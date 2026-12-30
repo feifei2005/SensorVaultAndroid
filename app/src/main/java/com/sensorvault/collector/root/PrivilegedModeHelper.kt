@@ -36,7 +36,7 @@ object PrivilegedModeHelper {
         val sUid = if (sAlive) runCatching { Shizuku.getUid() }.getOrDefault(-1) else -1
 
         val dInit = runCatching { Dhizuku.init(context) }.getOrDefault(false)
-        val dAvail = dInit && runCatching { Dhizuku.isAvailable() }.getOrDefault(false)
+        val dAvail = dInit
         val dGranted = if (dAvail) {
             runCatching { Dhizuku.isPermissionGranted() }.getOrDefault(false)
         } else false
@@ -58,7 +58,7 @@ object PrivilegedModeHelper {
 
     fun requestDhizukuPermission(context: Context, onResult: (Boolean) -> Unit) {
         try {
-            if (!Dhizuku.init(context) || !Dhizuku.isAvailable()) {
+            if (!Dhizuku.init(context)) {
                 onResult(false)
                 return
             }
@@ -118,7 +118,7 @@ object PrivilegedModeHelper {
     }
 
     fun applyDhizukuSetup(context: Context): RootPrivilegesHelper.RootResult {
-        if (!runCatching { Dhizuku.init(context) && Dhizuku.isAvailable() }.getOrDefault(false)) {
+        if (!runCatching { Dhizuku.init(context) }.getOrDefault(false)) {
             return RootPrivilegesHelper.RootResult(false, "未检测到可用的 Dhizuku (Device Owner) 服务")
         }
         if (!runCatching { Dhizuku.isPermissionGranted() }.getOrDefault(false)) {
