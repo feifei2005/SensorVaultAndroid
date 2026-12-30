@@ -14,6 +14,10 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.net.wifi.WifiManager
+import android.net.wifi.rtt.RangingRequest
+import android.net.wifi.rtt.RangingResult
+import android.net.wifi.rtt.RangingResultCallback
+import android.net.wifi.rtt.WifiRttManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.telephony.AccessNetworkConstants
@@ -33,62 +37,25 @@ import android.telephony.TelephonyScanManager
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.sensorvault.collector.config.CollectorConfig
-import com.sensorvault.collector.storage.RotatingCsvWriter
-import java.io.File
+import com.sensorvault.collector.storage.DbRecord
+import com.sensorvault.collector.storage.SensorDatabase
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
-/**
- * Multi-Band RF & Wireless Environment Collector (event/timer-driven, zero busy-wait):
- * 1) Cellular Multi-SIM Neighbor + Full-Band Active Modem Scan (5G NR / LTE / WCDMA / GSM):
- *    Captures serving + neighbor + cross-carrier towers with ARFCN/EARFCN/NRARFCN, MCC/MNC,
- *    TAC/LAC, PCI, RSRP, RSRQ, SINR.
- * 2) Wi-Fi 2.4 / 5 / 6 GHz full channel scan (centerFreq0/1, bandwidth, Wi-Fi standard, capabilities).
- * 3) BLE 2.4 GHz duty-cycled scan (PHY, TxPower, manufacturer IDs).
- * 4) Optional Bluetooth Classic inquiry sweep (when full-band RF sweep is enabled).
- */
 class WirelessCollector(
     private val context: Context,
-    sessionDir: File,
     private val config: CollectorConfig,
-    totalBytesCounter: AtomicLong
+    private val database: SensorDatabase
 ) {
     companion object {
         private const val TAG = "WirelessCollector"
     }
 
-    private val wirelessDir = File(sessionDir, "wireless").apply { mkdirs() }
-    private val wifiWriter = RotatingCsvWriter(
-        wirelessDir,
-        "wifi",
-        "wall_time_ms,bssid,ssid,rssi_dbm,freq_mhz,center_freq0_mhz,center_freq1_mhz,channel_width,wifi_standard,capabilities,timestamp_us",
-        rotateMinutes = config.csvRotateMinutes,
-        totalBytesCounter = totalBytesCounter
-    )
-    private val bleWriter = RotatingCsvWriter(
-        wirelessDir,
-        "ble",
-        "wall_time_ms,mac,name,rssi_dbm,tx_power,primary_phy,connectable,mfr_ids",
-        rotateMinutes = config.csvRotateMinutes,
-        totalBytesCounter = totalBytesCounter
-    )
-    private val btClassicWriter = RotatingCsvWriter(
-        wirelessDir,
-        "bt_classic",
-        "wall_time_ms,mac,name,rssi_dbm,device_type",
-        rotateMinutes = config.csvRotateMinutes,
-        totalBytesCounter = totalBytesCounter
-    )
-    private val cellWriter = RotatingCsvWriter(
-        wirelessDir,
-        "cellular_rf",
-        "wall_time_ms,source,sub_id,rat,registered,mcc,mnc,tac_or_lac,cid_or_nci,pci_or_psc,channel_arfcn,bw_khz_or_bands,rsrp_or_dbm,rsrq,sinr,level",
-        rotateMinutes = config.csvRotateMinutes,
-        totalBytesCounter = totalBytesCounter
-    )
-
     private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
+    private val wifiRttManager: WifiRttManager? =
+        if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_RTT)) {
+            context.getSystemService(Context.WIFI_RTT_RANGING_SERVICE) as? WifiRttManager
+        } else null
     private val telephonyManager = context.getSystemService(Context.TELEPHONY_SERVICE) as TelephonyManager
     private val subscriptionManager = context.getSystemService(Context.TELEPHONY_SUBSCRIPTION_SERVICE) as SubscriptionManager
     private val btManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager
@@ -99,7 +66,6 @@ class WirelessCollector(
     private val running = AtomicBoolean(false)
     private var bleScanning = false
     private var activeNetworkScan: NetworkScan? = null
-    private var lastBtClassicSweepMs = 0L
 
     private val wifiReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -109,12 +75,66 @@ class WirelessCollector(
             val wallMs = System.currentTimeMillis()
             val results = runCatching { wifiManager.scanResults }.getOrDefault(emptyList())
             results.forEach { r ->
-                val cleanSsid = (r.SSID ?: "").replace(",", " ").replace("\n", " ")
-                val cleanCap = (r.capabilities ?: "").replace(",", ";")
-                wifiWriter.writeLine(
-                    "$wallMs,${r.BSSID},$cleanSsid,${r.level},${r.frequency},${r.centerFreq0},${r.centerFreq1},${r.channelWidth},${r.wifiStandard},$cleanCap,${r.timestamp}"
+                database.enqueue(
+                    DbRecord.Wifi(
+                        wallTimeMs = wallMs,
+                        bssid = r.BSSID ?: "",
+                        ssid = r.SSID ?: "",
+                        rssiDbm = r.level,
+                        freqMhz = r.frequency,
+                        centerFreq0Mhz = r.centerFreq0,
+                        centerFreq1Mhz = r.centerFreq1,
+                        channelWidth = r.channelWidth,
+                        wifiStandard = r.wifiStandard,
+                        capabilities = r.capabilities ?: "",
+                        timestampUs = r.timestamp
+                    )
                 )
             }
+            // Zero-overhead Wi-Fi RTT: only trigger ranging when 802.11mc FTM APs are actually seen
+            val rttAps = results.filter { it.is80211mcResponder }
+            if (rttAps.isNotEmpty()) {
+                triggerWifiRttRanging(rttAps)
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun triggerWifiRttRanging(responders: List<android.net.wifi.ScanResult>) {
+        val mgr = wifiRttManager ?: return
+        if (!mgr.isAvailable || !hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)) return
+        val maxPeers = RangingRequest.getMaxPeers()
+        val req = RangingRequest.Builder()
+            .addAccessPoints(responders.take(maxPeers))
+            .build()
+        runCatching {
+            mgr.startRanging(req, cellExecutor, object : RangingResultCallback() {
+                override fun onRangingFailure(code: Int) {
+                    Log.w(TAG, "Wi-Fi RTT ranging failure code=$code")
+                }
+
+                override fun onRangingResults(results: MutableList<RangingResult>) {
+                    val now = System.currentTimeMillis()
+                    for (r in results) {
+                        val mac = r.macAddress?.toString() ?: ""
+                        val ok = r.status == RangingResult.STATUS_SUCCESS
+                        database.enqueue(
+                            DbRecord.WifiRtt(
+                                wallTimeMs = now,
+                                mac = mac,
+                                status = r.status,
+                                distanceMm = if (ok) r.distanceMm else -1,
+                                distanceStdMm = if (ok) r.distanceStdDevMm else -1,
+                                rssiDbm = if (ok) r.rssi else -999,
+                                numAttempted = if (ok) r.numAttemptedMeasurements else 0,
+                                numSuccessful = if (ok) r.numSuccessfulMeasurements else 0
+                            )
+                        )
+                    }
+                }
+            })
+        }.onFailure {
+            Log.w(TAG, "Wi-Fi RTT startRanging error: ${it.message}")
         }
     }
 
@@ -131,7 +151,15 @@ class WirelessCollector(
             val devType = if (hasPerm(Manifest.permission.BLUETOOTH_CONNECT)) {
                 runCatching { dev.type }.getOrDefault(-1)
             } else -1
-            btClassicWriter.writeLine("${System.currentTimeMillis()},${dev.address},${name.replace(",", " ")},$rssi,$devType")
+            database.enqueue(
+                DbRecord.BtClassic(
+                    wallTimeMs = System.currentTimeMillis(),
+                    mac = dev.address ?: "",
+                    name = name,
+                    rssiDbm = rssi,
+                    deviceType = devType
+                )
+            )
         }
     }
 
@@ -152,8 +180,17 @@ class WirelessCollector(
                     }
                 }
             }
-            bleWriter.writeLine(
-                "$wallMs,${dev.address},${name.replace(",", " ")},${result.rssi},${result.txPower},${result.primaryPhy},${result.isConnectable},$mfrIds"
+            database.enqueue(
+                DbRecord.Ble(
+                    wallTimeMs = wallMs,
+                    mac = dev.address ?: "",
+                    name = name,
+                    rssiDbm = result.rssi,
+                    txPower = result.txPower,
+                    primaryPhy = result.primaryPhy,
+                    connectable = if (result.isConnectable) 1 else 0,
+                    mfrIds = mfrIds
+                )
             )
         }
 
@@ -163,16 +200,28 @@ class WirelessCollector(
         }
     }
 
-    private val pollRunnable = object : Runnable {
+    // Independent per-modality schedulers (cell=1s, wifi=15s, btClassic=60s, BLE=continuous)
+    private val cellInfoRunnable = object : Runnable {
+        override fun run() {
+            if (!running.get()) return
+            triggerMultiSimCellUpdate()
+            handler?.postDelayed(this, config.cellInfoIntervalMs)
+        }
+    }
+
+    private val wifiScanRunnable = object : Runnable {
         override fun run() {
             if (!running.get()) return
             triggerWifiScan()
-            triggerMultiSimCellUpdate()
-            triggerBleWindow()
-            if (config.enableFullBandRfSweep) {
-                triggerBtClassicSweepIfDue()
-            }
-            handler?.postDelayed(this, config.wirelessScanIntervalMs)
+            handler?.postDelayed(this, config.wifiScanIntervalMs)
+        }
+    }
+
+    private val btClassicRunnable = object : Runnable {
+        override fun run() {
+            if (!running.get()) return
+            triggerBtClassicSweep()
+            handler?.postDelayed(this, config.btClassicSweepIntervalMs)
         }
     }
 
@@ -193,16 +242,13 @@ class WirelessCollector(
                 context.registerReceiver(btClassicReceiver, IntentFilter(BluetoothDevice.ACTION_FOUND))
             }
             startFullBandModemNetworkScan()
+            handler?.post(btClassicRunnable)
         }
-        handler?.post(pollRunnable)
+        handler?.post(cellInfoRunnable)
+        handler?.post(wifiScanRunnable)
+        startBleContinuous()
     }
 
-    /**
-     * Commands the cellular modem to periodically scan all supported bands across
-     * 5G NR (NGRAN), 4G LTE (EUTRAN), 3G WCDMA (UTRAN), and 2G GSM (GERAN),
-     * discovering cross-carrier base stations beyond the serving network.
-     * Fails gracefully on devices/ROMs that restrict TelephonyManager.requestNetworkScan.
-     */
     @SuppressLint("MissingPermission")
     private fun startFullBandModemNetworkScan() {
         if (!hasPerm(Manifest.permission.ACCESS_FINE_LOCATION)) return
@@ -217,30 +263,28 @@ class WirelessCollector(
                 NetworkScanRequest.SCAN_TYPE_PERIODIC,
                 specifiers,
                 config.fullBandCellScanIntervalSec.coerceIn(5, 300),
-                60, // maxSearchTime sec
-                true, // incrementalResults
-                5, // incrementalResultsPeriodicity sec
-                null // null = all PLMNs (cross-carrier)
+                60,
+                true,
+                5,
+                null
             )
             activeNetworkScan = telephonyManager.requestNetworkScan(
                 request,
                 cellExecutor,
                 object : TelephonyScanManager.NetworkScanCallback() {
                     override fun onResults(results: MutableList<CellInfo>) {
-                        writeCellList("NETSCAN", -1, results)
+                        enqueueCellList("NETSCAN", -1, results)
                     }
 
                     override fun onError(error: Int) {
-                        Log.w(TAG, "Full-band NetworkScan returned error=$error (modem/ROM policy); neighbor cell polling remains active")
+                        Log.w(TAG, "Full-band NetworkScan error=$error; 1s neighbor cell polling stays active")
                     }
 
-                    override fun onComplete() {
-                        Log.i(TAG, "Full-band NetworkScan cycle completed")
-                    }
+                    override fun onComplete() = Unit
                 }
             )
         } catch (t: Throwable) {
-            Log.w(TAG, "Full-band NetworkScan unavailable on this ROM (${t.message}); using multi-SIM neighbor polling")
+            Log.w(TAG, "Full-band NetworkScan unavailable (${t.message}); using multi-SIM polling")
         }
     }
 
@@ -275,63 +319,101 @@ class WirelessCollector(
         runCatching {
             tm.requestCellInfoUpdate(cellExecutor, object : TelephonyManager.CellInfoCallback() {
                 override fun onCellInfo(cellInfo: MutableList<CellInfo>) {
-                    writeCellList("POLL", subId, cellInfo)
+                    enqueueCellList("POLL", subId, cellInfo)
                 }
             })
         }.onFailure {
             val cached = runCatching { tm.allCellInfo }.getOrDefault(emptyList())
-            if (cached != null) writeCellList("CACHED", subId, cached)
+            if (cached != null) enqueueCellList("CACHED", subId, cached)
         }
     }
 
-    private fun writeCellList(source: String, subId: Int, list: List<CellInfo>) {
+    private fun enqueueCellList(source: String, subId: Int, list: List<CellInfo>) {
         val wallMs = System.currentTimeMillis()
         for (info in list) {
-            val line = when (info) {
+            val rec = when (info) {
                 is CellInfoLte -> {
                     val id = info.cellIdentity
                     val sig = info.cellSignalStrength
-                    "$wallMs,$source,$subId,LTE,${info.isRegistered},${id.mccString ?: ""},${id.mncString ?: ""},${id.tac},${id.ci},${id.pci},${id.earfcn},${id.bandwidth},${sig.rsrp},${sig.rsrq},${sig.rssnr},${sig.level}"
+                    DbRecord.CellRf(
+                        wallTimeMs = wallMs, source = source, subId = subId, rat = "LTE",
+                        registered = if (info.isRegistered) 1 else 0,
+                        mcc = id.mccString ?: "", mnc = id.mncString ?: "",
+                        tacOrLac = id.tac.toLong(), cidOrNci = id.ci.toLong(),
+                        pciOrPsc = id.pci, channelArfcn = id.earfcn,
+                        bwOrBands = id.bandwidth.toString(),
+                        rsrpOrDbm = sig.rsrp, rsrq = sig.rsrq, sinr = sig.rssnr, level = sig.level
+                    )
                 }
                 is CellInfoNr -> {
                     val id = info.cellIdentity as? CellIdentityNr
                     val sig = info.cellSignalStrength as? CellSignalStrengthNr
-                    val bands = id?.bands?.joinToString(";") ?: ""
-                    "$wallMs,$source,$subId,NR,${info.isRegistered},${id?.mccString ?: ""},${id?.mncString ?: ""},${id?.tac ?: -1},${id?.nci ?: -1},${id?.pci ?: -1},${id?.nrarfcn ?: -1},$bands,${sig?.ssRsrp ?: info.cellSignalStrength.dbm},${sig?.ssRsrq ?: Int.MAX_VALUE},${sig?.ssSinr ?: Int.MAX_VALUE},${info.cellSignalStrength.level}"
+                    val rsrp = sig?.ssRsrp?.takeIf { it != CellInfo.UNAVAILABLE }
+                        ?: sig?.csiRsrp?.takeIf { it != CellInfo.UNAVAILABLE }
+                        ?: info.cellSignalStrength.dbm
+                    val rsrq = sig?.ssRsrq?.takeIf { it != CellInfo.UNAVAILABLE }
+                        ?: sig?.csiRsrq ?: CellInfo.UNAVAILABLE
+                    val sinr = sig?.ssSinr?.takeIf { it != CellInfo.UNAVAILABLE }
+                        ?: sig?.csiSinr ?: CellInfo.UNAVAILABLE
+                    DbRecord.CellRf(
+                        wallTimeMs = wallMs, source = source, subId = subId, rat = "NR",
+                        registered = if (info.isRegistered) 1 else 0,
+                        mcc = id?.mccString ?: "", mnc = id?.mncString ?: "",
+                        tacOrLac = (id?.tac ?: -1).toLong(), cidOrNci = id?.nci ?: -1L,
+                        pciOrPsc = id?.pci ?: -1, channelArfcn = id?.nrarfcn ?: -1,
+                        bwOrBands = id?.bands?.joinToString(";") ?: "",
+                        rsrpOrDbm = rsrp, rsrq = rsrq, sinr = sinr, level = info.cellSignalStrength.level
+                    )
                 }
                 is CellInfoWcdma -> {
                     val id = info.cellIdentity
                     val sig = info.cellSignalStrength
-                    "$wallMs,$source,$subId,WCDMA,${info.isRegistered},${id.mccString ?: ""},${id.mncString ?: ""},${id.lac},${id.cid},${id.psc},${id.uarfcn},-1,${sig.dbm},-1,-1,${sig.level}"
+                    DbRecord.CellRf(
+                        wallTimeMs = wallMs, source = source, subId = subId, rat = "WCDMA",
+                        registered = if (info.isRegistered) 1 else 0,
+                        mcc = id.mccString ?: "", mnc = id.mncString ?: "",
+                        tacOrLac = id.lac.toLong(), cidOrNci = id.cid.toLong(),
+                        pciOrPsc = id.psc, channelArfcn = id.uarfcn, bwOrBands = "",
+                        rsrpOrDbm = sig.dbm, rsrq = CellInfo.UNAVAILABLE, sinr = CellInfo.UNAVAILABLE, level = sig.level
+                    )
                 }
                 is CellInfoGsm -> {
                     val id = info.cellIdentity
                     val sig = info.cellSignalStrength
-                    "$wallMs,$source,$subId,GSM,${info.isRegistered},${id.mccString ?: ""},${id.mncString ?: ""},${id.lac},${id.cid},-1,${id.arfcn},-1,${sig.dbm},-1,-1,${sig.level}"
+                    DbRecord.CellRf(
+                        wallTimeMs = wallMs, source = source, subId = subId, rat = "GSM",
+                        registered = if (info.isRegistered) 1 else 0,
+                        mcc = id.mccString ?: "", mnc = id.mncString ?: "",
+                        tacOrLac = id.lac.toLong(), cidOrNci = id.cid.toLong(),
+                        pciOrPsc = -1, channelArfcn = id.arfcn, bwOrBands = "",
+                        rsrpOrDbm = sig.dbm, rsrq = CellInfo.UNAVAILABLE, sinr = CellInfo.UNAVAILABLE, level = sig.level
+                    )
                 }
                 else -> continue
             }
-            cellWriter.writeLine(line)
+            database.enqueue(rec)
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun triggerBleWindow() {
+    private fun startBleContinuous() {
         if (!hasPerm(Manifest.permission.BLUETOOTH_SCAN)) return
         val adapter = btManager.adapter
         if (adapter == null || !adapter.isEnabled) return
         val scanner: BluetoothLeScanner = adapter.bluetoothLeScanner ?: return
         if (bleScanning) return
 
+        val mode = if (config.bleContinuousLowLatency) {
+            ScanSettings.SCAN_MODE_LOW_LATENCY
+        } else {
+            ScanSettings.SCAN_MODE_LOW_POWER
+        }
         val settings = ScanSettings.Builder()
-            .setScanMode(ScanSettings.SCAN_MODE_LOW_POWER)
+            .setScanMode(mode)
             .build()
         runCatching {
             scanner.startScan(null, settings, bleCallback)
             bleScanning = true
-            handler?.postDelayed({
-                stopBleScan(scanner)
-            }, config.bleScanDurationMs)
         }.onFailure {
             Log.w(TAG, "BLE startScan error: ${it.message}")
             bleScanning = false
@@ -339,13 +421,10 @@ class WirelessCollector(
     }
 
     @SuppressLint("MissingPermission")
-    private fun triggerBtClassicSweepIfDue() {
+    private fun triggerBtClassicSweep() {
         if (!hasPerm(Manifest.permission.BLUETOOTH_SCAN)) return
-        val now = System.currentTimeMillis()
-        if (now - lastBtClassicSweepMs < config.btClassicSweepIntervalMs) return
         val adapter = btManager.adapter ?: return
         if (!adapter.isEnabled || adapter.isDiscovering) return
-        lastBtClassicSweepMs = now
         runCatching { adapter.startDiscovery() }
     }
 
@@ -375,9 +454,5 @@ class WirelessCollector(
         handlerThread = null
         handler = null
         cellExecutor.shutdownNow()
-        wifiWriter.close()
-        bleWriter.close()
-        btClassicWriter.close()
-        cellWriter.close()
     }
 }

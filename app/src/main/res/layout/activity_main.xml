@@ -15,7 +15,7 @@
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="SensorVault 多传感器 / 多麦 / 射频扫频"
+            android:text="SensorVault v1.4 · FLAC + SQLite + Zstd"
             android:textColor="@color/text_primary"
             android:textSize="19sp"
             android:textStyle="bold" />
@@ -25,7 +25,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="Android 12+ 无忙等待 · 全邻区/跨运营商扫频 · GNSS L1/L5 · su 增强"
+            android:text="v1.5 · 原始未校准IMU · GNSS伪距/电文 · RTT测距 · 高频无线 · .tar.zst"
             android:textColor="@color/text_secondary"
             android:textSize="12sp" />
 
@@ -75,6 +75,16 @@
                     android:text="麦克风状态: 未启动"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
+
+                <TextView
+                    android:id="@+id/tvGnssStatus"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:fontFamily="monospace"
+                    android:text="GNSS / SU 状态: 待启动"
+                    android:textColor="@color/text_secondary"
+                    android:textSize="12sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
@@ -105,11 +115,11 @@
                 app:cornerRadius="10dp" />
         </LinearLayout>
 
-        <!-- RF Full-Band Sweep Options Card -->
+        <!-- Export Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="12dp"
             app:cardBackgroundColor="@color/card_bg"
             app:cardCornerRadius="12dp"
             app:cardElevation="2dp">
@@ -123,35 +133,108 @@
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="多频段射频扫频设置"
+                    android:text="数据打包与导出（.tar.zst / Zstandard）"
                     android:textColor="@color/text_primary"
                     android:textSize="15sp"
                     android:textStyle="bold" />
 
-                <com.google.android.material.switchmaterial.SwitchMaterial
-                    android:id="@+id/switchFullBandRf"
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnExportTarZst"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="8dp"
+                    android:backgroundTint="@color/primary_dark"
+                    android:text="导出最新会话为 .tar.zst（流式压缩 + 分享/保存至 Download）" />
+
+                <TextView
+                    android:id="@+id/tvExportStatus"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="6dp"
-                    android:checked="true"
-                    android:text="启用全频段主动扫频（跨运营商 5G NR/LTE/3G/2G 基站扫描 + 经典蓝牙发现）"
-                    android:textSize="13sp" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="4dp"
-                    android:text="默认同时采集：双卡全邻区频点(EARFCN/NRARFCN/RSRP/SINR)、Wi-Fi 2.4/5/6GHz 全信道、BLE 广播与 GNSS 多星座载波频率(L1/L5/B1/E1)载噪比。"
+                    android:fontFamily="monospace"
+                    android:text="导出状态: 待命"
                     android:textColor="@color/text_secondary"
                     android:textSize="12sp" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Root (su) Keep-Alive & Permission Maintenance Card -->
+        <!-- Audio & RF Options Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="12dp"
+            app:cardBackgroundColor="@color/card_bg"
+            app:cardCornerRadius="12dp"
+            app:cardElevation="2dp">
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="vertical"
+                android:padding="14dp">
+
+                <TextView
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="音频编码与多频段扫频设置"
+                    android:textColor="@color/text_primary"
+                    android:textSize="15sp"
+                    android:textStyle="bold" />
+
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/switchFlac"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp"
+                    android:checked="true"
+                    android:text="使用无损 FLAC 实时压缩（优先硬件编码器，自动匹配本机真实声道数）"
+                    android:textSize="13sp" />
+
+                <com.google.android.material.switchmaterial.SwitchMaterial
+                    android:id="@+id/switchFullBandRf"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="4dp"
+                    android:checked="true"
+                    android:text="启用全频段主动扫频（跨运营商 5G/4G/3G/2G + 经典蓝牙）"
+                    android:textSize="13sp" />
+
+                <RadioGroup
+                    android:id="@+id/rgMicMode"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="6dp">
+
+                    <RadioButton
+                        android:id="@+id/rbMultiChannel"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:checked="true"
+                        android:text="推荐：单流多声道 UNPROCESSED/CAMCORDER（零时差独立物理麦）"
+                        android:textSize="13sp" />
+
+                    <RadioButton
+                        android:id="@+id/rbAuto"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="自动探测（优先并发多流，受限时回退多声道）"
+                        android:textSize="13sp" />
+
+                    <RadioButton
+                        android:id="@+id/rbMultiDevice"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:text="强制并发多 AudioRecord（部分高通 HAL 可能混流）"
+                        android:textSize="13sp" />
+                </RadioGroup>
+            </LinearLayout>
+        </com.google.android.material.card.MaterialCardView>
+
+        <!-- Root (su) Keep-Alive Card -->
+        <com.google.android.material.card.MaterialCardView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
             app:cardBackgroundColor="@color/card_bg"
             app:cardCornerRadius="12dp"
             app:cardElevation="2dp">
@@ -198,11 +281,11 @@
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
 
-        <!-- Live Permission & Background Readiness Checklist Card -->
+        <!-- Permission Checklist Card -->
         <com.google.android.material.card.MaterialCardView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
+            android:layout_marginTop="12dp"
             app:cardBackgroundColor="@color/card_bg"
             app:cardCornerRadius="12dp"
             app:cardElevation="2dp">
@@ -270,61 +353,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="4dp"
-                    android:text="5. 探测本机物理麦克风硬件列表" />
-            </LinearLayout>
-        </com.google.android.material.card.MaterialCardView>
-
-        <!-- Mic Mode Card -->
-        <com.google.android.material.card.MaterialCardView
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="14dp"
-            app:cardBackgroundColor="@color/card_bg"
-            app:cardCornerRadius="12dp"
-            app:cardElevation="2dp">
-
-            <LinearLayout
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical"
-                android:padding="14dp">
-
-                <TextView
-                    android:layout_width="wrap_content"
-                    android:layout_height="wrap_content"
-                    android:text="多麦克风采集模式"
-                    android:textColor="@color/text_primary"
-                    android:textSize="15sp"
-                    android:textStyle="bold" />
-
-                <RadioGroup
-                    android:id="@+id/rgMicMode"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="6dp">
-
-                    <RadioButton
-                        android:id="@+id/rbAuto"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:checked="true"
-                        android:text="自动模式（优先并发多麦克风，受限时回退多声道原始采集）"
-                        android:textSize="13sp" />
-
-                    <RadioButton
-                        android:id="@+id/rbMultiDevice"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="强制并发多 AudioRecord（逐个绑定内置物理麦克风）"
-                        android:textSize="13sp" />
-
-                    <RadioButton
-                        android:id="@+id/rbMultiChannel"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:text="单流多声道 UNPROCESSED/CAMCORDER（2/3/4 声道同相采集）"
-                        android:textSize="13sp" />
-                </RadioGroup>
+                    android:text="5. 探测本机物理麦克风与 FLAC 编码器" />
             </LinearLayout>
         </com.google.android.material.card.MaterialCardView>
     </LinearLayout>

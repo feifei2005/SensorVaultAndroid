@@ -12,6 +12,9 @@ import android.os.Process
 import android.util.Log
 import com.sensorvault.collector.config.CollectorConfig
 import com.sensorvault.collector.config.MicCaptureMode
+import com.sensorvault.collector.storage.AudioSegmentWriter
+import com.sensorvault.collector.storage.DbRecord
+import com.sensorvault.collector.storage.SafeFlacWriter
 import com.sensorvault.collector.storage.SafeWavWriter
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -22,6 +25,7 @@ class MultiMicRecorder(
     private val sessionDir: File,
     private val config: CollectorConfig,
     private val totalBytesCounter: AtomicLong,
+    private val onAudioSegmentFinished: (DbRecord.AudioSeg) -> Unit,
     private val onStatusUpdate: (String) -> Unit
 ) {
     companion object {
@@ -32,8 +36,10 @@ class MultiMicRecorder(
             val inputs = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
                 .filter { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
             val mics = runCatching { am.microphones }.getOrDefault(emptyList())
+            val flac = SafeFlacWriter.probeBestFlacEncoder()
 
             return buildString {
+                appendLine("FLAC 编码器: ${flac?.let { "${it.name} (hw=${it.hwAccelerated})" } ?: "不可用(将回退WAV)"}")
                 appendLine("内置麦克风 AudioDeviceInfo (${inputs.size} 个):")
                 inputs.forEachIndexed { i, d ->
                     appendLine(
@@ -60,20 +66,48 @@ class MultiMicRecorder(
     private data class ActiveStream(
         val label: String,
         val record: AudioRecord,
-        val writer: SafeWavWriter,
+        val writer: AudioSegmentWriter,
         val thread: Thread
     )
 
     private val running = AtomicBoolean(false)
     private val activeStreams = mutableListOf<ActiveStream>()
 
+    private fun createAudioWriter(audioDir: File, prefix: String, sampleRate: Int, channels: Int): AudioSegmentWriter {
+        if (config.useFlacLossless) {
+            val flac = runCatching {
+                SafeFlacWriter(
+                    sessionDir = audioDir,
+                    filePrefix = prefix,
+                    sampleRate = sampleRate,
+                    channelCount = channels,
+                    rotateMinutes = config.audioRotateMinutes,
+                    totalBytesCounter = totalBytesCounter,
+                    onSegmentFinished = onAudioSegmentFinished
+                )
+            }.onFailure {
+                Log.w(TAG, "FLAC encoder init failed (${it.message}), falling back to WAV")
+            }.getOrNull()
+            if (flac != null) return flac
+        }
+        return SafeWavWriter(
+            sessionDir = audioDir,
+            filePrefix = prefix,
+            sampleRate = sampleRate,
+            channelCount = channels,
+            rotateMinutes = config.audioRotateMinutes,
+            headerSyncIntervalMs = config.wavHeaderSyncIntervalMs,
+            totalBytesCounter = totalBytesCounter,
+            onSegmentFinished = onAudioSegmentFinished
+        )
+    }
+
     @SuppressLint("MissingPermission")
     fun start() {
         if (!running.compareAndSet(false, true)) return
 
         val audioDir = File(sessionDir, "audio").apply { mkdirs() }
-        val hwSummary = probeHardwareSummary(context)
-        File(audioDir, "mic_hardware_probe.txt").writeText(hwSummary)
+        File(audioDir, "mic_hardware_probe.txt").writeText(probeHardwareSummary(context))
 
         val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val builtinMics = am.getDevices(AudioManager.GET_DEVICES_INPUTS)
@@ -90,7 +124,9 @@ class MultiMicRecorder(
         }
 
         if (!startedConcurrent) {
-            startMultiChannelRaw(audioDir)
+            // Cap channel probe to real hardware max channels to prevent dead-zero padding channels
+            val maxHwCh = builtinMics.flatMap { it.channelCounts.toList() }.maxOrNull()?.coerceIn(1, 4) ?: 2
+            startMultiChannelRaw(audioDir, maxHwCh)
         }
 
         dumpActiveMicsMetadata(audioDir)
@@ -143,32 +179,25 @@ class MultiMicRecorder(
         opened.forEachIndexed { idx, (dev, rec) ->
             val safeAddr = dev.address.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "id${dev.id}" }
             val label = "mic${idx}_$safeAddr"
-            val writer = SafeWavWriter(
-                sessionDir = audioDir,
-                filePrefix = label,
-                sampleRate = sampleRate,
-                channelCount = 1,
-                rotateMinutes = config.wavRotateMinutes,
-                headerSyncIntervalMs = config.wavHeaderSyncIntervalMs,
-                totalBytesCounter = totalBytesCounter
-            )
+            val writer = createAudioWriter(audioDir, label, sampleRate, 1)
             val thread = spawnReadThread(label, rec, writer)
             activeStreams.add(ActiveStream(label, rec, writer, thread))
         }
 
-        onStatusUpdate("并发多麦克风运行中: ${activeStreams.size} 路独立流 (${activeStreams.joinToString { it.label }})")
+        val firstW = activeStreams.first().writer
+        onStatusUpdate("并发多麦 [${firstW.formatLabel}/${firstW.encoderLabel}]: ${activeStreams.size} 路")
         return true
     }
 
     @SuppressLint("MissingPermission")
-    private fun startMultiChannelRaw(audioDir: File) {
+    private fun startMultiChannelRaw(audioDir: File, maxHwChannels: Int) {
         val sampleRate = config.audioSampleRateHz
         val sources = listOf(
             MediaRecorder.AudioSource.UNPROCESSED,
             MediaRecorder.AudioSource.CAMCORDER,
             MediaRecorder.AudioSource.MIC
         )
-        val channelCandidates = listOf(4, 3, 2, 1)
+        val channelCandidates = (maxHwChannels downTo 1).toList()
 
         var chosenRecord: AudioRecord? = null
         var chosenChannels = 1
@@ -203,18 +232,11 @@ class MultiMicRecorder(
         }
 
         val label = "multimic_${chosenChannels}ch_src$chosenSource"
-        val writer = SafeWavWriter(
-            sessionDir = audioDir,
-            filePrefix = label,
-            sampleRate = sampleRate,
-            channelCount = chosenChannels,
-            rotateMinutes = config.wavRotateMinutes,
-            headerSyncIntervalMs = config.wavHeaderSyncIntervalMs,
-            totalBytesCounter = totalBytesCounter
-        )
+        val writer = createAudioWriter(audioDir, label, sampleRate, chosenChannels)
         val thread = spawnReadThread(label, rec, writer)
         activeStreams.add(ActiveStream(label, rec, writer, thread))
-        onStatusUpdate("多声道原始采集运行中: ${chosenChannels} 声道 @ ${sampleRate}Hz (source=$chosenSource)")
+        val hwTag = if (writer.isHardwareAccelerated) "HW" else "SW"
+        onStatusUpdate("${chosenChannels}声道 ${writer.formatLabel} ($hwTag:${writer.encoderLabel}) @ ${sampleRate}Hz")
     }
 
     @SuppressLint("MissingPermission")
@@ -278,11 +300,12 @@ class MultiMicRecorder(
     private fun spawnReadThread(
         label: String,
         record: AudioRecord,
-        writer: SafeWavWriter
+        writer: AudioSegmentWriter
     ): Thread {
         val t = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-            val buf = ByteArray(32 * 1024)
+            // Thread-private fixed buffer: never shared across threads, consumed synchronously before next read
+            val buf = ByteArray(16 * 1024)
             var backoffMs = 100L
 
             while (running.get()) {
@@ -293,23 +316,18 @@ class MultiMicRecorder(
                         try {
                             writer.writePcm(buf, read)
                         } catch (e: Throwable) {
-                            Log.e(TAG, "WAV write error ($label): ${e.message}")
+                            Log.e(TAG, "Audio write error ($label): ${e.message}")
                         }
                     }
                     read == AudioRecord.ERROR_INVALID_OPERATION ||
                         read == AudioRecord.ERROR_BAD_VALUE ||
                         read == AudioRecord.ERROR_DEAD_OBJECT -> {
-                        Log.e(TAG, "Fatal AudioRecord error ($label): $read, exiting read thread")
+                        Log.e(TAG, "Fatal AudioRecord error ($label): $read")
                         onStatusUpdate("麦克风流异常终止 ($label, code=$read)")
                         break
                     }
                     else -> {
-                        Log.w(TAG, "AudioRecord non-positive read ($label): $read, backing off ${backoffMs}ms")
-                        try {
-                            Thread.sleep(backoffMs)
-                        } catch (_: InterruptedException) {
-                            break
-                        }
+                        try { Thread.sleep(backoffMs) } catch (_: InterruptedException) { break }
                         backoffMs = (backoffMs * 2).coerceAtMost(2_000L)
                     }
                 }
@@ -323,7 +341,7 @@ class MultiMicRecorder(
         val sb = StringBuilder()
         sb.appendLine("active_streams=${activeStreams.size}")
         activeStreams.forEach { s ->
-            sb.appendLine("Stream: ${s.label}, ch=${s.record.channelCount}, rate=${s.record.sampleRate}, routedDev=${s.record.routedDevice?.id}/${s.record.routedDevice?.address}")
+            sb.appendLine("Stream: ${s.label}, format=${s.writer.formatLabel}, encoder=${s.writer.encoderLabel}, hw=${s.writer.isHardwareAccelerated}, ch=${s.record.channelCount}, rate=${s.record.sampleRate}, routedDev=${s.record.routedDevice?.id}/${s.record.routedDevice?.address}")
             val activeMics = runCatching { s.record.activeMicrophones }.getOrDefault(emptyList())
             activeMics.forEach { m ->
                 sb.appendLine("  ActiveMic: id=${m.id}, desc=${m.description}, addr=${m.address}, dir=${m.directionality}, pos=(${m.position.x},${m.position.y},${m.position.z})")
@@ -338,7 +356,7 @@ class MultiMicRecorder(
             runCatching { s.thread.interrupt() }
         }
         activeStreams.forEach { s ->
-            runCatching { s.thread.join(1500) }
+            runCatching { s.thread.join(2000) }
             runCatching { s.record.release() }
             runCatching { s.writer.close() }
         }

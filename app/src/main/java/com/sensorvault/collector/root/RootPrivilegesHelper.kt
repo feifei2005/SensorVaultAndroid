@@ -10,6 +10,7 @@ import java.util.concurrent.TimeUnit
 object RootPrivilegesHelper {
 
     private const val TAG = "RootPrivilegesHelper"
+    private const val KEY_FULL_GNSS = "enable_gnss_raw_meas_full_tracking"
 
     data class RootResult(
         val success: Boolean,
@@ -44,11 +45,40 @@ object RootPrivilegesHelper {
             if (disableWifiThrottle) {
                 add("settings put global wifi_scan_throttle_enabled 0")
             }
-
+            add("settings put global $KEY_FULL_GNSS 1")
             add("echo -900 > /proc/$pid/oom_score_adj")
         }
 
-        return runSuBatch(cmds)
+        val res = runSuBatch(cmds)
+        return if (res.success) {
+            val gnssRes = enableFullGnssMeasurements()
+            RootResult(true, "${res.summary} | ${gnssRes.summary}")
+        } else {
+            res
+        }
+    }
+
+    fun enableFullGnssMeasurements(): RootResult {
+        val script = "settings put global $KEY_FULL_GNSS 1 && settings get global $KEY_FULL_GNSS"
+        return try {
+            val proc = ProcessBuilder("su", "-c", script)
+                .redirectErrorStream(true)
+                .start()
+            val out = BufferedReader(InputStreamReader(proc.inputStream)).use { it.readText() }.trim()
+            val finished = proc.waitFor(8, TimeUnit.SECONDS)
+            if (!finished) {
+                proc.destroyForcibly()
+                return RootResult(false, "SU 开启全量 GNSS 超时（请检查授权弹窗）")
+            }
+            val code = proc.exitValue()
+            if (code == 0 && out.lines().lastOrNull()?.trim() == "1") {
+                RootResult(true, "SU 已强制开启全量 GNSS 观测（读回=1）")
+            } else {
+                RootResult(false, "SU 未能开启全量 GNSS (code=$code, out=${out.take(80)})")
+            }
+        } catch (t: Throwable) {
+            RootResult(false, "SU 不可用，无法写入全量 GNSS 设置: ${t.message}")
+        }
     }
 
     fun maintainProcessPriority(context: Context): RootResult {

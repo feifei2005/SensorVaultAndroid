@@ -1,1 +1,2 @@
 -keep class com.sensorvault.collector.** { *; }
+-keep class com.github.luben.zstd.** { *; }

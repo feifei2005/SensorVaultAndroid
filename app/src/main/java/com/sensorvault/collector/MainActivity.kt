@@ -15,6 +15,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
@@ -26,12 +27,15 @@ import com.sensorvault.collector.root.RootPrivilegesHelper
 import com.sensorvault.collector.service.CollectorSnapshot
 import com.sensorvault.collector.service.CollectorState
 import com.sensorvault.collector.service.SensorCollectorService
+import com.sensorvault.collector.storage.SessionExporter
+import com.sensorvault.collector.storage.SessionManager
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
@@ -91,10 +95,11 @@ class MainActivity : AppCompatActivity() {
 
     private fun restoreUiPrefs() {
         when (CollectorPrefs.getMicMode(this)) {
+            MicCaptureMode.MULTI_CHANNEL_RAW -> binding.rbMultiChannel.isChecked = true
             MicCaptureMode.AUTO_CONCURRENT_THEN_MULTICHANNEL -> binding.rbAuto.isChecked = true
             MicCaptureMode.MULTI_DEVICE_CONCURRENT -> binding.rbMultiDevice.isChecked = true
-            MicCaptureMode.MULTI_CHANNEL_RAW -> binding.rbMultiChannel.isChecked = true
         }
+        binding.switchFlac.isChecked = CollectorPrefs.isUseFlacEnabled(this)
         binding.switchRootMode.isChecked = CollectorPrefs.isRootKeepAliveEnabled(this)
         binding.switchFullBandRf.isChecked = CollectorPrefs.isFullBandRfSweepEnabled(this)
     }
@@ -103,10 +108,14 @@ class MainActivity : AppCompatActivity() {
         binding.rgMicMode.setOnCheckedChangeListener { _, checkedId ->
             val mode = when (checkedId) {
                 R.id.rbMultiDevice -> MicCaptureMode.MULTI_DEVICE_CONCURRENT
-                R.id.rbMultiChannel -> MicCaptureMode.MULTI_CHANNEL_RAW
-                else -> MicCaptureMode.AUTO_CONCURRENT_THEN_MULTICHANNEL
+                R.id.rbAuto -> MicCaptureMode.AUTO_CONCURRENT_THEN_MULTICHANNEL
+                else -> MicCaptureMode.MULTI_CHANNEL_RAW
             }
             CollectorPrefs.setMicMode(this, mode)
+        }
+
+        binding.switchFlac.setOnCheckedChangeListener { _, isChecked ->
+            CollectorPrefs.setUseFlac(this, isChecked)
         }
 
         binding.switchFullBandRf.setOnCheckedChangeListener { _, isChecked ->
@@ -115,6 +124,10 @@ class MainActivity : AppCompatActivity() {
 
         binding.switchRootMode.setOnCheckedChangeListener { _, isChecked ->
             CollectorPrefs.setRootKeepAlive(this, isChecked)
+        }
+
+        binding.btnExportTarZst.setOnClickListener {
+            exportLatestSession()
         }
 
         binding.btnRootSetup.setOnClickListener {
@@ -132,37 +145,63 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.btnStart.setOnClickListener {
-            handleStartClick()
-        }
-
-        binding.btnStop.setOnClickListener {
-            SensorCollectorService.stopService(this)
-        }
-
-        binding.btnPermissions.setOnClickListener {
-            requestPermLauncher.launch(basePermissions)
-        }
-
-        binding.btnBgLocation.setOnClickListener {
-            requestBackgroundLocationStep()
-        }
-
-        binding.btnBatteryOpt.setOnClickListener {
-            requestIgnoreBatteryOptimization()
-        }
-
-        binding.btnExactAlarm.setOnClickListener {
-            requestExactAlarmSetting()
-        }
+        binding.btnStart.setOnClickListener { handleStartClick() }
+        binding.btnStop.setOnClickListener { SensorCollectorService.stopService(this) }
+        binding.btnPermissions.setOnClickListener { requestPermLauncher.launch(basePermissions) }
+        binding.btnBgLocation.setOnClickListener { requestBackgroundLocationStep() }
+        binding.btnBatteryOpt.setOnClickListener { requestIgnoreBatteryOptimization() }
+        binding.btnExactAlarm.setOnClickListener { requestExactAlarmSetting() }
 
         binding.btnDetectMics.setOnClickListener {
             val summary = MultiMicRecorder.probeHardwareSummary(this)
             AlertDialog.Builder(this)
-                .setTitle("物理麦克风硬件探测结果")
+                .setTitle("物理麦克风与 FLAC 编码器探测")
                 .setMessage(summary)
                 .setPositiveButton("确定", null)
                 .show()
+        }
+    }
+
+    private fun exportLatestSession() {
+        val targetDir = CollectorPrefs.getLastSessionDir(this)?.let { File(it) }?.takeIf { it.exists() }
+            ?: SessionManager.getLatestSessionDir(this)
+        if (targetDir == null) {
+            Toast.makeText(this, "未找到可导出的采集会话，请先开始并停止一次采集", Toast.LENGTH_LONG).show()
+            return
+        }
+        binding.btnExportTarZst.isEnabled = false
+        binding.tvExportStatus.text = "导出状态: 正在以 Zstd 压缩 ${targetDir.name}..."
+
+        lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching { SessionExporter.exportSessionToTarZst(this@MainActivity, targetDir, zstdLevel = 3) }
+            }
+            binding.btnExportTarZst.isEnabled = true
+            result.onSuccess { res ->
+                val mb = res.compressedBytes / (1024.0 * 1024.0)
+                val destInfo = res.downloadsDisplayName ?: res.archiveFile.absolutePath
+                binding.tvExportStatus.text = String.format(
+                    Locale.US,
+                    "导出成功: %.2f MB (%d 文件) -> %s",
+                    mb, res.fileCount, destInfo
+                )
+                shareArchive(res.archiveFile)
+            }.onFailure { err ->
+                binding.tvExportStatus.text = "导出失败: ${err.message}"
+                Toast.makeText(this@MainActivity, "导出失败: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun shareArchive(file: File) {
+        runCatching {
+            val uri = FileProvider.getUriForFile(this, "$packageName.fileprovider", file)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "application/zstd"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(Intent.createChooser(shareIntent, "分享 .tar.zst 采集归档"))
         }
     }
 
@@ -178,12 +217,8 @@ class MainActivity : AppCompatActivity() {
                 .setMessage(
                     "Android 12 要求定位设为“始终允许”，否则熄屏或后台恢复后定位、Wi-Fi 扫描与基站采集可能被系统拦截或返回空值。可直接点击主界面的“一键 su 授权”或手动前往系统设置升级。"
                 )
-                .setPositiveButton("去设为“始终允许”") { _, _ ->
-                    requestBackgroundLocationStep()
-                }
-                .setNegativeButton("仍要开始") { _, _ ->
-                    SensorCollectorService.startService(this)
-                }
+                .setPositiveButton("去设为“始终允许”") { _, _ -> requestBackgroundLocationStep() }
+                .setNegativeButton("仍要开始") { _, _ -> SensorCollectorService.startService(this) }
                 .show()
             return
         }
@@ -212,9 +247,7 @@ class MainActivity : AppCompatActivity() {
         runCatching {
             requestBgLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
         }.onFailure {
-            startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-            )
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
     }
 
@@ -226,9 +259,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         runCatching {
-            startActivity(
-                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
-            )
+            startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
         }.onFailure {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         }
@@ -241,13 +272,9 @@ class MainActivity : AppCompatActivity() {
             return
         }
         runCatching {
-            startActivity(
-                Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName"))
-            )
+            startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
         }.onFailure {
-            startActivity(
-                Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName"))
-            )
+            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
         }
     }
 
@@ -317,5 +344,6 @@ class MainActivity : AppCompatActivity() {
             binding.tvStatus.setTextColor(getColor(R.color.status_idle))
         }
         binding.tvMicInfo.text = "麦克风状态: ${snap.micStatus}"
+        binding.tvGnssStatus.text = "GNSS / SU 状态: ${snap.gnssStatus}"
     }
 }

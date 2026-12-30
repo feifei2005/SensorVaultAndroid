@@ -10,6 +10,7 @@ data class CollectorSnapshot(
     val bytesWritten: Long = 0L,
     val sessionPath: String = "-",
     val micStatus: String = "未启动",
+    val gnssStatus: String = "待启动",
     val freeSpaceMb: Long = -1L
 )
 

@@ -17,6 +17,12 @@ object SessionManager {
         return dir
     }
 
+    fun getLatestSessionDir(context: Context): File? {
+        val root = getRootDir(context)
+        return root.listFiles { f -> f.isDirectory && f.name.startsWith("session_") }
+            ?.maxByOrNull { it.lastModified() }
+    }
+
     fun createOrResumeSession(context: Context, existingPath: String?): File {
         if (!existingPath.isNullOrBlank()) {
             val existing = File(existingPath)
@@ -37,6 +43,7 @@ object SessionManager {
                 appendLine("device=${Build.DEVICE}")
                 appendLine("android_release=${Build.VERSION.RELEASE}")
                 appendLine("sdk_int=${Build.VERSION.SDK_INT}")
+                appendLine("storage_format=sqlite_wal_plus_flac")
             }
         )
         return sessionDir

@@ -11,8 +11,8 @@ android {
         applicationId = "com.sensorvault.collector"
         minSdk = 31
         targetSdk = 31
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 6
+        versionName = "1.5.0"
     }
 
     buildTypes {
@@ -47,4 +47,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.7.0")
     implementation("androidx.work:work-runtime-ktx:2.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.7.3")
+
+    // Streaming .tar.zst export (native Zstd JNI + Apache Commons Compress TAR)
+    implementation("org.apache.commons:commons-compress:1.26.0")
+    implementation("com.github.luben:zstd-jni:1.5.5-11@aar")
 }

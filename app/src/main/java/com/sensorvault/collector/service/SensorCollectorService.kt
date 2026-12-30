@@ -30,6 +30,7 @@ import com.sensorvault.collector.collectors.WirelessCollector
 import com.sensorvault.collector.config.CollectorConfig
 import com.sensorvault.collector.config.CollectorPrefs
 import com.sensorvault.collector.root.RootPrivilegesHelper
+import com.sensorvault.collector.storage.SensorDatabase
 import com.sensorvault.collector.storage.SessionManager
 import java.io.File
 import java.util.Locale
@@ -68,6 +69,7 @@ class SensorCollectorService : Service() {
     private var startTimeMs: Long = 0L
     private val totalBytes = AtomicLong(0L)
 
+    private var database: SensorDatabase? = null
     private var multiMicRecorder: MultiMicRecorder? = null
     private var imuCollector: ImuCollector? = null
     private var locationCollector: LocationCollector? = null
@@ -149,7 +151,7 @@ class SensorCollectorService : Service() {
             startForeground(NOTIF_ID, notif, fgsTypes)
             true
         } catch (se: SecurityException) {
-            Log.w(TAG, "Full FGS type blocked (${se.message}); degrading to DATA_SYNC to preserve IMU/recovery")
+            Log.w(TAG, "Full FGS type blocked (${se.message}); degrading to DATA_SYNC")
             var fallbackTypes = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             if (hasPerm(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
                 fallbackTypes = fallbackTypes or ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
@@ -170,21 +172,28 @@ class SensorCollectorService : Service() {
 
         acquireWakeLock()
 
-        if (CollectorPrefs.isRootKeepAliveEnabled(this)) {
-            rootExecutor.execute {
-                val res = RootPrivilegesHelper.maintainProcessPriority(this)
-                Log.i(TAG, "Root maintain result: ${res.summary}")
+        rootExecutor.execute {
+            if (CollectorPrefs.isRootKeepAliveEnabled(this)) {
+                val keepRes = RootPrivilegesHelper.maintainProcessPriority(this)
+                Log.i(TAG, "Root maintain result: ${keepRes.summary}")
             }
+            val gnssRes = RootPrivilegesHelper.enableFullGnssMeasurements()
+            Log.i(TAG, "SU Full GNSS result: ${gnssRes.summary}")
+            CollectorState.update { it.copy(gnssStatus = gnssRes.summary) }
         }
 
         val config = CollectorConfig(
             micMode = CollectorPrefs.getMicMode(this),
+            useFlacLossless = CollectorPrefs.isUseFlacEnabled(this),
             enableFullBandRfSweep = CollectorPrefs.isFullBandRfSweepEnabled(this)
         )
         val dir = SessionManager.createOrResumeSession(this, CollectorPrefs.getActiveSessionDir(this))
         sessionDir = dir
         CollectorPrefs.setShouldRun(this, true)
         CollectorPrefs.setActiveSessionDir(this, dir.absolutePath)
+
+        val db = SensorDatabase(dir, totalBytes)
+        database = db
 
         CollectorState.update {
             it.copy(
@@ -198,24 +207,31 @@ class SensorCollectorService : Service() {
 
         if (fullFgsGranted && hasPerm(Manifest.permission.RECORD_AUDIO)) {
             runCatching {
-                multiMicRecorder = MultiMicRecorder(this, dir, config, totalBytes) { status ->
-                    CollectorState.update { it.copy(micStatus = status) }
-                }.also { it.start() }
+                multiMicRecorder = MultiMicRecorder(
+                    context = this,
+                    sessionDir = dir,
+                    config = config,
+                    totalBytesCounter = totalBytes,
+                    onAudioSegmentFinished = { seg -> db.enqueue(seg) },
+                    onStatusUpdate = { status -> CollectorState.update { it.copy(micStatus = status) } }
+                ).also { it.start() }
             }.onFailure { Log.e(TAG, "MultiMicRecorder failed", it) }
         }
 
         runCatching {
-            imuCollector = ImuCollector(this, dir, config, totalBytes).also { it.start() }
+            imuCollector = ImuCollector(this, config, db).also { it.start() }
         }.onFailure { Log.e(TAG, "ImuCollector failed", it) }
 
         if (hasPerm(Manifest.permission.ACCESS_FINE_LOCATION) || hasPerm(Manifest.permission.ACCESS_COARSE_LOCATION)) {
             runCatching {
-                locationCollector = LocationCollector(this, dir, config, totalBytes).also { it.start() }
+                locationCollector = LocationCollector(this, config, db) { status ->
+                    CollectorState.update { it.copy(gnssStatus = status) }
+                }.also { it.start() }
             }.onFailure { Log.e(TAG, "LocationCollector failed", it) }
         }
 
         runCatching {
-            wirelessCollector = WirelessCollector(this, dir, config, totalBytes).also { it.start() }
+            wirelessCollector = WirelessCollector(this, config, db).also { it.start() }
         }.onFailure { Log.e(TAG, "WirelessCollector failed", it) }
 
         scheduleWatchdogs()
@@ -229,6 +245,7 @@ class SensorCollectorService : Service() {
         mainHandler.removeCallbacksAndMessages(null)
         cancelWatchdogs()
 
+        // Stop producers first so final records & audio segments flush into SQLite cleanly
         runCatching { multiMicRecorder?.stop() }
         runCatching { imuCollector?.stop() }
         runCatching { locationCollector?.stop() }
@@ -238,10 +255,13 @@ class SensorCollectorService : Service() {
         locationCollector = null
         wirelessCollector = null
 
+        runCatching { database?.close() }
+        database = null
+
         releaseWakeLock()
 
         CollectorState.update {
-            it.copy(isRunning = false, micStatus = "已停止并保存")
+            it.copy(isRunning = false, micStatus = "已停止并保存 (SQLite WAL 已合并)")
         }
 
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -315,6 +335,7 @@ class SensorCollectorService : Service() {
             runCatching { imuCollector?.stop() }
             runCatching { locationCollector?.stop() }
             runCatching { wirelessCollector?.stop() }
+            runCatching { database?.close() }
             releaseWakeLock()
         }
         rootExecutor.shutdownNow()

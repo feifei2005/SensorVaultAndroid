@@ -17,9 +17,16 @@ class SafeWavWriter(
     private val bitsPerSample: Int = 16,
     private val rotateMinutes: Int = 15,
     private val headerSyncIntervalMs: Long = 15_000L,
-    private val totalBytesCounter: AtomicLong? = null
-) {
+    private val totalBytesCounter: AtomicLong? = null,
+    private val onSegmentFinished: ((DbRecord.AudioSeg) -> Unit)? = null
+) : AudioSegmentWriter {
+
+    override val formatLabel: String = "WAV_PCM16"
+    override val encoderLabel: String = "pcm_raw"
+    override val isHardwareAccelerated: Boolean = false
+
     private var raf: RandomAccessFile? = null
+    private var currentFile: File? = null
     private var dataBytesWritten: Long = 0L
     private var partIndex = 0
     private var partStartMs = 0L
@@ -44,6 +51,7 @@ class SafeWavWriter(
         )
         val r = RandomAccessFile(file, "rw")
         raf = r
+        currentFile = file
         dataBytesWritten = 0L
         partStartMs = System.currentTimeMillis()
         lastHeaderSyncMs = partStartMs
@@ -51,8 +59,8 @@ class SafeWavWriter(
         totalBytesCounter?.addAndGet(44L)
     }
 
-    fun writePcm(buffer: ByteArray, length: Int) {
-        if (closed || length <= 0) return
+    override fun writePcm(buffer: ByteArray, length: Int) {
+        if (closed || length <= 0 || length > buffer.size) return
         val now = System.currentTimeMillis()
         if (now - partStartMs >= rotateMs || dataBytesWritten + length >= maxFileBytes) {
             openNextPart()
@@ -103,15 +111,33 @@ class SafeWavWriter(
 
     private fun finalizeCurrentPart() {
         val r = raf ?: return
+        val file = currentFile
+        val endMs = System.currentTimeMillis()
         runCatching {
             writeWavHeader(r, dataBytesWritten)
             r.fd.sync()
             r.close()
         }
+        if (file != null && dataBytesWritten > 0) {
+            onSegmentFinished?.invoke(
+                DbRecord.AudioSeg(
+                    startMs = partStartMs,
+                    endMs = endMs,
+                    fileName = "audio/${file.name}",
+                    format = formatLabel,
+                    channels = channelCount,
+                    sampleRate = sampleRate,
+                    encoderName = encoderLabel,
+                    hwAccelerated = 0,
+                    bytes = dataBytesWritten + 44L
+                )
+            )
+        }
         raf = null
+        currentFile = null
     }
 
-    fun close() {
+    override fun close() {
         if (closed) return
         closed = true
         finalizeCurrentPart()
