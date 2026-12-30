@@ -11,8 +11,8 @@ android {
         applicationId = "com.sensorvault.collector"
         minSdk = 31
         targetSdk = 31
-        versionCode = 6
-        versionName = "1.5.0"
+        versionCode = 7
+        versionName = "1.6.0"
     }
 
     buildTypes {
@@ -51,4 +51,9 @@ dependencies {
     // Streaming .tar.zst export (native Zstd JNI + Apache Commons Compress TAR)
     implementation("org.apache.commons:commons-compress:1.26.0")
     implementation("com.github.luben:zstd-jni:1.5.5-11@aar")
+
+    // Privileged non-root authorization frameworks (Shizuku / Sui & Dhizuku)
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("io.github.iamr0s:Dhizuku-API:2.9.0")
 }

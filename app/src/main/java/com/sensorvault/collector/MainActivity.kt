@@ -83,11 +83,67 @@ class MainActivity : AppCompatActivity() {
         restoreUiPrefs()
         setupListeners()
         observeStateLifecycleAware()
+        runCatching { Shizuku.addRequestPermissionResultListener(shizukuPermListener) }
+    }
+
+    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { reqCode, grantResult ->
+        if (reqCode == PrivilegedModeHelper.SHIZUKU_REQ_CODE) {
+            if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                runShizukuSetupNow()
+            } else {
+                binding.tvRootStatus.text = "提权配置状态: Shizuku 授权被拒绝"
+            }
+            refreshPrivilegedChannels()
+        }
+    }
+
+    override fun onDestroy() {
+        runCatching { Shizuku.removeRequestPermissionResultListener(shizukuPermListener) }
+        super.onDestroy()
     }
 
     override fun onResume() {
         super.onResume()
         refreshPermissionChecklist()
+        refreshPrivilegedChannels()
+    }
+
+    private fun refreshPrivilegedChannels() {
+        lifecycleScope.launch {
+            val st = withContext(Dispatchers.IO) { PrivilegedModeHelper.probeStatus(this@MainActivity) }
+            val sText = when {
+                st.shizukuAlive && st.shizukuGranted -> "✅ Shizuku 已授权 (uid=${st.shizukuUid})"
+                st.shizukuAlive -> "⚠️ Shizuku 运行中（待授权）"
+                else -> "⚪ Shizuku 未启动"
+            }
+            val dText = when {
+                st.dhizukuAvailable && st.dhizukuGranted -> "✅ Dhizuku 已授权"
+                st.dhizukuAvailable -> "⚠️ Dhizuku 可用（待授权）"
+                else -> "⚪ Dhizuku 未激活"
+            }
+            binding.tvPrivChannels.text = "$sText
+$dText"
+        }
+    }
+
+    private fun runShizukuSetupNow() {
+        binding.tvRootStatus.text = "提权配置状态: 正在通过 Shizuku 配置..."
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) { PrivilegedModeHelper.applyShizukuSetup(this@MainActivity) }
+            binding.tvRootStatus.text = "提权配置状态: ${res.summary}"
+            refreshPermissionChecklist()
+            refreshPrivilegedChannels()
+        }
+    }
+
+    private fun runDhizukuSetupNow() {
+        binding.tvRootStatus.text = "提权配置状态: 正在通过 Dhizuku 配置..."
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) { PrivilegedModeHelper.applyDhizukuSetup(this@MainActivity) }
+            binding.tvRootStatus.text = "提权配置状态: ${res.summary}"
+            refreshPermissionChecklist()
+            refreshPrivilegedChannels()
+        }
     }
 
     private fun hasPerm(perm: String): Boolean =
@@ -131,17 +187,46 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnRootSetup.setOnClickListener {
-            binding.tvRootStatus.text = "Root 状态: 正在调用 su 配置..."
+            binding.tvRootStatus.text = "提权配置状态: 正在调用 su 配置..."
             lifecycleScope.launch {
                 val res = withContext(Dispatchers.IO) {
                     RootPrivilegesHelper.applyFullSetup(this@MainActivity, disableWifiThrottle = true)
                 }
-                binding.tvRootStatus.text = "Root 状态: ${res.summary}"
+                binding.tvRootStatus.text = "提权配置状态: ${res.summary}"
                 if (res.success) {
                     binding.switchRootMode.isChecked = true
                     CollectorPrefs.setRootKeepAlive(this@MainActivity, true)
                 }
                 refreshPermissionChecklist()
+                refreshPrivilegedChannels()
+            }
+        }
+
+        binding.btnShizukuSetup.setOnClickListener {
+            val st = PrivilegedModeHelper.probeStatus(this)
+            when {
+                !st.shizukuAlive -> {
+                    binding.tvRootStatus.text = "提权配置状态: 未检测到运行中的 Shizuku，请先在 Shizuku App 内通过无线调试启动"
+                }
+                !st.shizukuGranted -> {
+                    binding.tvRootStatus.text = "提权配置状态: 正在请求 Shizuku 授权..."
+                    PrivilegedModeHelper.requestShizukuPermission()
+                }
+                else -> runShizukuSetupNow()
+            }
+        }
+
+        binding.btnDhizukuSetup.setOnClickListener {
+            binding.tvRootStatus.text = "提权配置状态: 正在检测并请求 Dhizuku 授权..."
+            PrivilegedModeHelper.requestDhizukuPermission(this) { granted ->
+                runOnUiThread {
+                    if (granted) {
+                        runDhizukuSetupNow()
+                    } else {
+                        binding.tvRootStatus.text = "提权配置状态: Dhizuku 未激活或授权被拒绝"
+                        refreshPrivilegedChannels()
+                    }
+                }
             }
         }
 

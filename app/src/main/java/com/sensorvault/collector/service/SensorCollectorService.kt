@@ -29,7 +29,9 @@ import com.sensorvault.collector.collectors.MultiMicRecorder
 import com.sensorvault.collector.collectors.WirelessCollector
 import com.sensorvault.collector.config.CollectorConfig
 import com.sensorvault.collector.config.CollectorPrefs
+import com.sensorvault.collector.root.PrivilegedModeHelper
 import com.sensorvault.collector.root.RootPrivilegesHelper
+import rikka.shizuku.Shizuku
 import com.sensorvault.collector.storage.SensorDatabase
 import com.sensorvault.collector.storage.SessionManager
 import java.io.File
@@ -177,7 +179,7 @@ class SensorCollectorService : Service() {
                 val keepRes = RootPrivilegesHelper.maintainProcessPriority(this)
                 Log.i(TAG, "Root maintain result: ${keepRes.summary}")
             }
-            val gnssRes = RootPrivilegesHelper.enableFullGnssMeasurements()
+            val gnssRes = com.sensorvault.collector.root.PrivilegedModeHelper.enableFullGnssAuto(this)
             Log.i(TAG, "SU Full GNSS result: ${gnssRes.summary}")
             CollectorState.update { it.copy(gnssStatus = gnssRes.summary) }
         }
