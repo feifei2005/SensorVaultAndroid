@@ -23,7 +23,9 @@ import com.sensorvault.collector.collectors.MultiMicRecorder
 import com.sensorvault.collector.config.CollectorPrefs
 import com.sensorvault.collector.config.MicCaptureMode
 import com.sensorvault.collector.databinding.ActivityMainBinding
+import com.sensorvault.collector.root.PrivilegedModeHelper
 import com.sensorvault.collector.root.RootPrivilegesHelper
+import rikka.shizuku.Shizuku
 import com.sensorvault.collector.service.CollectorSnapshot
 import com.sensorvault.collector.service.CollectorState
 import com.sensorvault.collector.service.SensorCollectorService
@@ -121,8 +123,7 @@ class MainActivity : AppCompatActivity() {
                 st.dhizukuAvailable -> "⚠️ Dhizuku 可用（待授权）"
                 else -> "⚪ Dhizuku 未激活"
             }
-            binding.tvPrivChannels.text = "$sText
-$dText"
+            binding.tvPrivChannels.text = "$sText\n$dText"
         }
     }
 
