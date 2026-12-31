@@ -114,7 +114,7 @@ class WirelessCollector(
                 }
                 Intent.ACTION_SCREEN_OFF -> {
                     screenOn = false
-                    Log.i(TAG, "Screen OFF → restart BLE scan in LOW_POWER mode")
+                    Log.i(TAG, "Screen OFF → restart filtered BLE scan in LOW_LATENCY mode")
                     restartBleScan()
                 }
                 BluetoothAdapter.ACTION_STATE_CHANGED -> {
@@ -550,10 +550,10 @@ class WirelessCollector(
         val scanner: BluetoothLeScanner = adapter.bluetoothLeScanner ?: return
         if (bleScanning) return
 
-        // LOW_LATENCY is only appropriate while the screen is on. For long background sessions,
-        // Android 8+/OEM power management suspends unfiltered LOW_LATENCY scans when the screen
-        // turns off; switch to LOW_POWER (and let the watchdog restart it) to keep coverage.
-        val useLowLatency = config.bleContinuousLowLatency && screenOn
+        // LOW_LATENCY is desired even while the screen is off; Android only blocks it
+        // for *unfiltered* scans. A non-empty filter list is supplied below when the
+        // screen is off (ScanManager.requiresScreenOn()).
+        val useLowLatency = config.bleContinuousLowLatency
         val mode = if (useLowLatency) {
             ScanSettings.SCAN_MODE_LOW_LATENCY
         } else {
