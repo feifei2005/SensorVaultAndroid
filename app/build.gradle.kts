@@ -11,8 +11,8 @@ android {
         applicationId = "com.sensorvault.collector"
         minSdk = 31
         targetSdk = 31
-        versionCode = 12
-        versionName = "1.6.5"
+        versionCode = 13
+        versionName = "1.6.6"
     }
 
     buildTypes {
@@ -55,4 +55,7 @@ dependencies {
     implementation("dev.rikka.shizuku:api:13.1.5")
     implementation("dev.rikka.shizuku:provider:13.1.5")
     implementation("io.github.iamr0s:Dhizuku-API:2.5.4")
+
+    // Xposed API stubs: compile-only, provided at runtime by LSPosed.
+    compileOnly(files("libs/xposed-api-stubs.jar"))
 }

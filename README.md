@@ -1,4 +1,4 @@
-# SensorVault Android (v1.6.5)
+# SensorVault Android (v1.6.6)
 
 面向 Android 12 (API 31+) 的**多传感器原始遥测与多麦克风无损记录仪**，专注于低功耗后台采集、原始数据保真与一键流式归档。
 
@@ -23,6 +23,7 @@
 
 ## 更新日志
 
+- **v1.6.6**：SensorVault 自身注册为 LSPosed 模块：`BleScanHook` hook `com.android.bluetooth.gatt.ScanManager$ClientHandler.requiresScreenOn(ScanClient)`，仅对 SensorVault 放行熄屏未过滤扫描；在 LSPosed Manager/寄生管理器中启用模块并将作用域勾选 `com.android.bluetooth`。
 - **v1.6.5**：熄屏低延迟 BLE 扫描继续使用 `SCAN_MODE_LOW_LATENCY`（配合非空 `ScanFilter`），不再因熄屏降级为 LOW_POWER。
 - **v1.6.4**：熄屏低延迟 BLE 扫描：使用非空 `ScanFilter`（常见厂商 ID + 已观测厂商/服务 UUID）绕过 Android 的未过滤扫描熄屏暂停；Root/Shizuku 配置增加 `ble_scan_background_mode=2`、低延迟窗口/间隔参数。
 - **v1.6.3**：修复 BLE 长时间扫描中断（监听屏幕/蓝牙状态，熄屏自动切换 LOW_POWER；90 s 无结果或每 10 分钟 watchdog 主动重启；`onScanFailed` 30 s 重试）。
