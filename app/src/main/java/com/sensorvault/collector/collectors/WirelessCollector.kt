@@ -2,6 +2,7 @@ package com.sensorvault.collector.collectors
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
@@ -20,6 +21,7 @@ import android.net.wifi.rtt.RangingResultCallback
 import android.net.wifi.rtt.WifiRttManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.PowerManager
 import android.telephony.AccessNetworkConstants
 import android.telephony.CellIdentityNr
 import android.telephony.CellInfo
@@ -49,11 +51,13 @@ class WirelessCollector(
 ) {
     companion object {
         private const val TAG = "WirelessCollector"
-        private const val BLE_WATCHDOG_INTERVAL_MS = 60_000L
-        private const val BLE_WATCHDOG_TIMEOUT_MS = 5 * 60_000L
+        private const val BLE_WATCHDOG_INTERVAL_MS = 30_000L
+        private const val BLE_WATCHDOG_TIMEOUT_MS = 90_000L
         private const val BLE_RETRY_DELAY_MS = 30_000L
+        private const val BLE_PERIODIC_RESTART_MS = 10 * 60_000L
     }
 
+    private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
     private val wifiRttManager: WifiRttManager? =
         if (context.packageManager.hasSystemFeature(PackageManager.FEATURE_WIFI_RTT)) {
@@ -71,20 +75,57 @@ class WirelessCollector(
     private var bleScanning = false
     @Volatile
     private var lastBleResultMs = 0L
+    @Volatile
+    private var lastBleRestartMs = 0L
+    @Volatile
+    private var screenOn = true
     private var activeNetworkScan: NetworkScan? = null
 
     private val bleWatchdogRunnable = object : Runnable {
         override fun run() {
             if (!running.get()) return
             val now = System.currentTimeMillis()
-            if (!bleScanning || now - lastBleResultMs > BLE_WATCHDOG_TIMEOUT_MS) {
+            val silentMs = now - lastBleResultMs
+            val periodicRestart = now - lastBleRestartMs > BLE_PERIODIC_RESTART_MS
+            if (!bleScanning || silentMs > BLE_WATCHDOG_TIMEOUT_MS || periodicRestart) {
                 Log.w(
                     TAG,
-                    "BLE scan watchdog restart (scanning=$bleScanning, silent=${now - lastBleResultMs}ms)"
+                    "BLE scan watchdog restart (scanning=$bleScanning, silent=${silentMs}ms, " +
+                        "periodic=$periodicRestart, screenOn=$screenOn)"
                 )
                 restartBleScan()
             }
             handler?.postDelayed(this, BLE_WATCHDOG_INTERVAL_MS)
+        }
+    }
+
+    private val radioStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(ctx: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_ON -> {
+                    screenOn = true
+                    Log.i(TAG, "Screen ON → restart BLE scan in LOW_LATENCY mode")
+                    restartBleScan()
+                }
+                Intent.ACTION_SCREEN_OFF -> {
+                    screenOn = false
+                    Log.i(TAG, "Screen OFF → restart BLE scan in LOW_POWER mode")
+                    restartBleScan()
+                }
+                BluetoothAdapter.ACTION_STATE_CHANGED -> {
+                    when (intent.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1)) {
+                        BluetoothAdapter.STATE_ON -> {
+                            Log.i(TAG, "Bluetooth ON → restart BLE scan")
+                            bleScanning = false
+                            restartBleScan()
+                        }
+                        BluetoothAdapter.STATE_OFF -> {
+                            Log.i(TAG, "Bluetooth OFF → BLE scan stopped")
+                            bleScanning = false
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -261,7 +302,19 @@ class WirelessCollector(
         val ht = HandlerThread("WirelessCollectorThread").apply { start() }
         handlerThread = ht
         handler = Handler(ht.looper)
+        screenOn = powerManager.isInteractive
+        lastBleRestartMs = System.currentTimeMillis()
 
+        runCatching {
+            context.registerReceiver(
+                radioStateReceiver,
+                IntentFilter().apply {
+                    addAction(Intent.ACTION_SCREEN_ON)
+                    addAction(Intent.ACTION_SCREEN_OFF)
+                    addAction(BluetoothAdapter.ACTION_STATE_CHANGED)
+                }
+            )
+        }
         runCatching {
             context.registerReceiver(wifiReceiver, IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION))
         }
@@ -430,11 +483,18 @@ class WirelessCollector(
     private fun startBleContinuous() {
         if (!hasPerm(Manifest.permission.BLUETOOTH_SCAN)) return
         val adapter = btManager.adapter
-        if (adapter == null || !adapter.isEnabled) return
+        if (adapter == null || !adapter.isEnabled) {
+            Log.w(TAG, "BLE start skipped: adapter unavailable/disabled (screenOn=$screenOn)")
+            return
+        }
         val scanner: BluetoothLeScanner = adapter.bluetoothLeScanner ?: return
         if (bleScanning) return
 
-        val mode = if (config.bleContinuousLowLatency) {
+        // LOW_LATENCY is only appropriate while the screen is on. For long background sessions,
+        // Android 8+/OEM power management suspends unfiltered LOW_LATENCY scans when the screen
+        // turns off; switch to LOW_POWER (and let the watchdog restart it) to keep coverage.
+        val useLowLatency = config.bleContinuousLowLatency && screenOn
+        val mode = if (useLowLatency) {
             ScanSettings.SCAN_MODE_LOW_LATENCY
         } else {
             ScanSettings.SCAN_MODE_LOW_POWER
@@ -446,6 +506,8 @@ class WirelessCollector(
             scanner.startScan(null, settings, bleCallback)
             bleScanning = true
             lastBleResultMs = System.currentTimeMillis()
+            lastBleRestartMs = System.currentTimeMillis()
+            Log.i(TAG, "BLE scan started mode=${if (useLowLatency) "LOW_LATENCY" else "LOW_POWER"}, screenOn=$screenOn")
         }.onFailure {
             Log.w(TAG, "BLE startScan error: ${it.message}")
             bleScanning = false
@@ -457,7 +519,9 @@ class WirelessCollector(
         val scanner = btManager.adapter?.bluetoothLeScanner
         runCatching { scanner?.stopScan(bleCallback) }
         bleScanning = false
-        lastBleResultMs = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        lastBleResultMs = now
+        lastBleRestartMs = now
         startBleContinuous()
     }
 
@@ -491,6 +555,7 @@ class WirelessCollector(
         }
         runCatching { context.unregisterReceiver(wifiReceiver) }
         runCatching { context.unregisterReceiver(btClassicReceiver) }
+        runCatching { context.unregisterReceiver(radioStateReceiver) }
         runCatching { handlerThread?.quitSafely() }
         handlerThread = null
         handler = null

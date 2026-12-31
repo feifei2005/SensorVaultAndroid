@@ -1,4 +1,4 @@
-# SensorVault Android (v1.6.2)
+# SensorVault Android (v1.6.3)
 
 面向 Android 12 (API 31+) 的**多传感器原始遥测与多麦克风无损记录仪**，专注于低功耗后台采集、原始数据保真与一键流式归档。
 
@@ -23,6 +23,7 @@
 
 ## 更新日志
 
+- **v1.6.3**：修复 BLE 长时间扫描中断（监听屏幕/蓝牙状态，熄屏自动切换 LOW_POWER；90 s 无结果或每 10 分钟 watchdog 主动重启；`onScanFailed` 30 s 重试）。
 - **v1.6.2**：修复多设备并发双麦路由校验（避免两路录音同源）、FLAC STREAMINFO `total_samples` 回写（修复无法 seek/时长错误）、BLE 扫描 watchdog 与失败重试（修复长时间空白）、`CellInfo.UNAVAILABLE` 信号值清洗（NR RSRP 不再写入 INT_MAX）。
 - **v1.6.1**：修复 `.tar.zst` 导出器（使用内置 USTAR/PAX TAR writer，替代 Android 上不兼容的 commons-compress）。
 
