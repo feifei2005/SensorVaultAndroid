@@ -45,6 +45,13 @@ object RootPrivilegesHelper {
             if (disableWifiThrottle) {
                 add("settings put global wifi_scan_throttle_enabled 0")
             }
+            // BLE: force low-latency background mode and keep the scan-always flag.
+            // Screen-off unfiltered scans are still blocked by Android's ScanManager;
+            // the collector uses a non-empty ScanFilter for screen-off scans.
+            add("settings put global ble_scan_background_mode 2")
+            add("settings put global ble_scan_low_latency_interval_ms 100")
+            add("settings put global ble_scan_low_latency_window_ms 100")
+            add("settings put global ble_scan_always_enabled 1")
             add("settings put global $KEY_FULL_GNSS 1")
             add("echo -900 > /proc/$pid/oom_score_adj")
         }

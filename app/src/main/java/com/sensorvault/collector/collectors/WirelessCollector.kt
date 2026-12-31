@@ -7,6 +7,7 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.le.BluetoothLeScanner
 import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
 import android.bluetooth.le.ScanResult
 import android.bluetooth.le.ScanSettings
 import android.content.BroadcastReceiver
@@ -21,6 +22,7 @@ import android.net.wifi.rtt.RangingResultCallback
 import android.net.wifi.rtt.WifiRttManager
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.ParcelUuid
 import android.os.PowerManager
 import android.telephony.AccessNetworkConstants
 import android.telephony.CellIdentityNr
@@ -42,6 +44,7 @@ import com.sensorvault.collector.config.CollectorConfig
 import com.sensorvault.collector.storage.DbRecord
 import com.sensorvault.collector.storage.SensorDatabase
 import java.util.concurrent.Executors
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
 class WirelessCollector(
@@ -80,6 +83,8 @@ class WirelessCollector(
     @Volatile
     private var screenOn = true
     private var activeNetworkScan: NetworkScan? = null
+    private val observedBleMfrIds = ConcurrentHashMap.newKeySet<Int>()
+    private val observedBleServiceUuids = ConcurrentHashMap.newKeySet<String>()
 
     private val bleWatchdogRunnable = object : Runnable {
         override fun run() {
@@ -235,6 +240,12 @@ class WirelessCollector(
                 runCatching { dev.name ?: "" }.getOrDefault("")
             } else ""
             val mfrSparse = result.scanRecord?.manufacturerSpecificData
+            if (mfrSparse != null) {
+                for (i in 0 until mfrSparse.size()) {
+                    observedBleMfrIds.add(mfrSparse.keyAt(i))
+                }
+            }
+            result.scanRecord?.serviceUuids?.forEach { observedBleServiceUuids.add(it.toString()) }
             val mfrIds = buildString {
                 if (mfrSparse != null) {
                     for (i in 0 until mfrSparse.size()) {
@@ -479,6 +490,55 @@ class WirelessCollector(
     private fun cleanSignal(value: Int): Int =
         if (value == CellInfo.UNAVAILABLE) -1 else value
 
+    /**
+     * Android 8.1+ suspends *unfiltered* BLE scans while the screen is off
+     * (ScanManager.requiresScreenOn()). A non-empty filter list makes the scan
+     * "filtered" and allows LOW_LATENCY scans to continue. Android 12/MIUI does
+     * not treat an empty ScanFilter as a valid filter, so use real manufacturer
+     * IDs/service UUIDs. Start with common IDs and add IDs observed during the
+     * screen-on phase; this covers the vast majority of cabin devices.
+     */
+    private fun buildBleFilters(): List<ScanFilter> {
+        val filters = mutableListOf<ScanFilter>()
+        val baseMfrIds = listOf(
+            0x004C, // Apple
+            0x0006, // Microsoft
+            0x0075, // Samsung
+            0x00E0, // Google
+            0x038F, 0x09C6, 0x027D, 0x079A, 0x012D, 0x05D6, 0xFFFF
+        )
+        (baseMfrIds + observedBleMfrIds.toList()).distinct().take(64).forEach { id ->
+            runCatching {
+                filters.add(
+                    ScanFilter.Builder()
+                        .setManufacturerData(id, ByteArray(0), ByteArray(0))
+                        .build()
+                )
+            }
+        }
+        val baseServiceUuids = listOf(
+            "0000180f-0000-1000-8000-00805f9b34fb",
+            "0000180a-0000-1000-8000-00805f9b34fb",
+            "0000180d-0000-1000-8000-00805f9b34fb",
+            "00001812-0000-1000-8000-00805f9b34fb",
+            "0000181a-0000-1000-8000-00805f9b34fb",
+            "0000181c-0000-1000-8000-00805f9b34fb",
+            "00001826-0000-1000-8000-00805f9b34fb",
+            "00001827-0000-1000-8000-00805f9b34fb",
+            "0000fe95-0000-1000-8000-00805f9b34fb",
+            "0000feaa-0000-1000-8000-00805f9b34fb",
+            "0000fff0-0000-1000-8000-00805f9b34fb",
+            "0000fff1-0000-1000-8000-00805f9b34fb",
+            "0000fd6f-0000-1000-8000-00805f9b34fb"
+        ) + observedBleServiceUuids.toList()
+        baseServiceUuids.distinct().take(32).forEach { uuid ->
+            runCatching {
+                filters.add(ScanFilter.Builder().setServiceUuid(ParcelUuid.fromString(uuid)).build())
+            }
+        }
+        return filters
+    }
+
     @SuppressLint("MissingPermission")
     private fun startBleContinuous() {
         if (!hasPerm(Manifest.permission.BLUETOOTH_SCAN)) return
@@ -502,12 +562,20 @@ class WirelessCollector(
         val settings = ScanSettings.Builder()
             .setScanMode(mode)
             .build()
+        // Unfiltered scans are suspended by Android when the screen is off. Use a
+        // non-empty filter list in that case so a foreground-service LOW_LATENCY scan
+        // can continue; keep the unfiltered scan when screen is on for maximum coverage.
+        val filters: List<ScanFilter>? = if (screenOn) null else buildBleFilters()
         runCatching {
-            scanner.startScan(null, settings, bleCallback)
+            scanner.startScan(filters, settings, bleCallback)
             bleScanning = true
             lastBleResultMs = System.currentTimeMillis()
             lastBleRestartMs = System.currentTimeMillis()
-            Log.i(TAG, "BLE scan started mode=${if (useLowLatency) "LOW_LATENCY" else "LOW_POWER"}, screenOn=$screenOn")
+            Log.i(
+                TAG,
+                "BLE scan started mode=${if (useLowLatency) "LOW_LATENCY" else "LOW_POWER"}, " +
+                    "screenOn=$screenOn, filters=${filters?.size ?: 0}"
+            )
         }.onFailure {
             Log.w(TAG, "BLE startScan error: ${it.message}")
             bleScanning = false

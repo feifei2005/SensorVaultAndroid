@@ -98,6 +98,10 @@ object PrivilegedModeHelper {
             "dumpsys deviceidle whitelist +$pkg",
             "am set-standby-bucket $pkg active",
             "settings put global wifi_scan_throttle_enabled 0",
+            "settings put global ble_scan_background_mode 2",
+            "settings put global ble_scan_low_latency_interval_ms 100",
+            "settings put global ble_scan_low_latency_window_ms 100",
+            "settings put global ble_scan_always_enabled 1",
             "settings put global $KEY_FULL_GNSS 1"
         )
     }
