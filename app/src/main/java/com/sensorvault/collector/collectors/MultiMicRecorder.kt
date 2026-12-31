@@ -156,7 +156,23 @@ class MultiMicRecorder(
                 try {
                     rec.startRecording()
                     if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                        opened.add(dev to rec)
+                        val routed = rec.routedDevice
+                        val activeIds = runCatching { rec.activeMicrophones.map { it.id } }.getOrDefault(emptyList())
+                        // A "per-device" stream must be routed to exactly the requested device and
+                        // must not be backed by the other built-in mic (which indicates the ROM
+                        // silently shared the primary input between two AudioRecords).
+                        val routeOk = routed != null && routed.id == dev.id &&
+                            (activeIds.isEmpty() || (activeIds.size == 1 && activeIds[0] == dev.id))
+                        if (!routeOk) {
+                            Log.w(
+                                TAG,
+                                "Mic id=${dev.id} rejected: routed=${routed?.id}, active=$activeIds"
+                            )
+                            runCatching { rec.stop() }
+                            rec.release()
+                        } else {
+                            opened.add(dev to rec)
+                        }
                     } else {
                         rec.release()
                     }
@@ -167,14 +183,16 @@ class MultiMicRecorder(
             }
         }
 
-        if (config.micMode == MicCaptureMode.AUTO_CONCURRENT_THEN_MULTICHANNEL && opened.size < 2) {
+        // Both AUTO_CONCURRENT_THEN_MULTICHANNEL and MULTI_DEVICE_CONCURRENT require at least two
+        // genuinely independent inputs; a single stream would silently degrade into a duplicate
+        // of the primary mic and produce misleading per-device files.
+        if (opened.size < 2) {
             opened.forEach { (_, rec) ->
                 runCatching { rec.stop() }
                 runCatching { rec.release() }
             }
             return false
         }
-        if (opened.isEmpty()) return false
 
         opened.forEachIndexed { idx, (dev, rec) ->
             val safeAddr = dev.address.replace(Regex("[^a-zA-Z0-9_-]"), "_").ifBlank { "id${dev.id}" }
@@ -284,7 +302,12 @@ class MultiMicRecorder(
 
                 if (rec.state == AudioRecord.STATE_INITIALIZED) {
                     if (preferredDevice != null) {
-                        rec.setPreferredDevice(preferredDevice)
+                        val routed = rec.setPreferredDevice(preferredDevice)
+                        if (!routed) {
+                            Log.w(TAG, "setPreferredDevice failed for mic id=${preferredDevice.id} (src=$src)")
+                            rec.release()
+                            continue
+                        }
                     }
                     return rec
                 } else {

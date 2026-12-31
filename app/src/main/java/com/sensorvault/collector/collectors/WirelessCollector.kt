@@ -49,6 +49,9 @@ class WirelessCollector(
 ) {
     companion object {
         private const val TAG = "WirelessCollector"
+        private const val BLE_WATCHDOG_INTERVAL_MS = 60_000L
+        private const val BLE_WATCHDOG_TIMEOUT_MS = 5 * 60_000L
+        private const val BLE_RETRY_DELAY_MS = 30_000L
     }
 
     private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
@@ -64,8 +67,26 @@ class WirelessCollector(
     private var handler: Handler? = null
     private val cellExecutor = Executors.newSingleThreadExecutor()
     private val running = AtomicBoolean(false)
+    @Volatile
     private var bleScanning = false
+    @Volatile
+    private var lastBleResultMs = 0L
     private var activeNetworkScan: NetworkScan? = null
+
+    private val bleWatchdogRunnable = object : Runnable {
+        override fun run() {
+            if (!running.get()) return
+            val now = System.currentTimeMillis()
+            if (!bleScanning || now - lastBleResultMs > BLE_WATCHDOG_TIMEOUT_MS) {
+                Log.w(
+                    TAG,
+                    "BLE scan watchdog restart (scanning=$bleScanning, silent=${now - lastBleResultMs}ms)"
+                )
+                restartBleScan()
+            }
+            handler?.postDelayed(this, BLE_WATCHDOG_INTERVAL_MS)
+        }
+    }
 
     private val wifiReceiver = object : BroadcastReceiver() {
         @SuppressLint("MissingPermission")
@@ -166,6 +187,7 @@ class WirelessCollector(
     private val bleCallback = object : ScanCallback() {
         @SuppressLint("MissingPermission")
         override fun onScanResult(callbackType: Int, result: ScanResult) {
+            lastBleResultMs = System.currentTimeMillis()
             val wallMs = System.currentTimeMillis()
             val dev = result.device
             val name = if (hasPerm(Manifest.permission.BLUETOOTH_CONNECT)) {
@@ -195,8 +217,14 @@ class WirelessCollector(
         }
 
         override fun onScanFailed(errorCode: Int) {
-            Log.w(TAG, "BLE scan failed: code=$errorCode")
+            Log.w(TAG, "BLE scan failed: code=$errorCode; retrying in ${BLE_RETRY_DELAY_MS}ms")
             bleScanning = false
+            handler?.postDelayed({
+                if (running.get()) {
+                    bleScanning = false
+                    startBleContinuous()
+                }
+            }, BLE_RETRY_DELAY_MS)
         }
     }
 
@@ -247,6 +275,7 @@ class WirelessCollector(
         handler?.post(cellInfoRunnable)
         handler?.post(wifiScanRunnable)
         startBleContinuous()
+        handler?.postDelayed(bleWatchdogRunnable, BLE_WATCHDOG_INTERVAL_MS)
     }
 
     @SuppressLint("MissingPermission")
@@ -342,19 +371,18 @@ class WirelessCollector(
                         tacOrLac = id.tac.toLong(), cidOrNci = id.ci.toLong(),
                         pciOrPsc = id.pci, channelArfcn = id.earfcn,
                         bwOrBands = id.bandwidth.toString(),
-                        rsrpOrDbm = sig.rsrp, rsrq = sig.rsrq, sinr = sig.rssnr, level = sig.level
+                        rsrpOrDbm = cleanSignal(sig.rsrp), rsrq = cleanSignal(sig.rsrq),
+                        sinr = cleanSignal(sig.rssnr), level = cleanSignal(sig.level)
                     )
                 }
                 is CellInfoNr -> {
                     val id = info.cellIdentity as? CellIdentityNr
                     val sig = info.cellSignalStrength as? CellSignalStrengthNr
-                    val rsrp = sig?.ssRsrp?.takeIf { it != CellInfo.UNAVAILABLE }
-                        ?: sig?.csiRsrp?.takeIf { it != CellInfo.UNAVAILABLE }
-                        ?: info.cellSignalStrength.dbm
-                    val rsrq = sig?.ssRsrq?.takeIf { it != CellInfo.UNAVAILABLE }
-                        ?: sig?.csiRsrq ?: CellInfo.UNAVAILABLE
-                    val sinr = sig?.ssSinr?.takeIf { it != CellInfo.UNAVAILABLE }
-                        ?: sig?.csiSinr ?: CellInfo.UNAVAILABLE
+                    val rsrp = cleanSignal(sig?.ssRsrp ?: CellInfo.UNAVAILABLE).takeIf { it != -1 }
+                        ?: cleanSignal(sig?.csiRsrp ?: CellInfo.UNAVAILABLE).takeIf { it != -1 }
+                        ?: cleanSignal(info.cellSignalStrength.dbm)
+                    val rsrq = cleanSignal(sig?.ssRsrq ?: sig?.csiRsrq ?: CellInfo.UNAVAILABLE)
+                    val sinr = cleanSignal(sig?.ssSinr ?: sig?.csiSinr ?: CellInfo.UNAVAILABLE)
                     DbRecord.CellRf(
                         wallTimeMs = wallMs, source = source, subId = subId, rat = "NR",
                         registered = if (info.isRegistered) 1 else 0,
@@ -362,7 +390,7 @@ class WirelessCollector(
                         tacOrLac = (id?.tac ?: -1).toLong(), cidOrNci = id?.nci ?: -1L,
                         pciOrPsc = id?.pci ?: -1, channelArfcn = id?.nrarfcn ?: -1,
                         bwOrBands = id?.bands?.joinToString(";") ?: "",
-                        rsrpOrDbm = rsrp, rsrq = rsrq, sinr = sinr, level = info.cellSignalStrength.level
+                        rsrpOrDbm = rsrp, rsrq = rsrq, sinr = sinr, level = cleanSignal(info.cellSignalStrength.level)
                     )
                 }
                 is CellInfoWcdma -> {
@@ -374,7 +402,7 @@ class WirelessCollector(
                         mcc = id.mccString ?: "", mnc = id.mncString ?: "",
                         tacOrLac = id.lac.toLong(), cidOrNci = id.cid.toLong(),
                         pciOrPsc = id.psc, channelArfcn = id.uarfcn, bwOrBands = "",
-                        rsrpOrDbm = sig.dbm, rsrq = CellInfo.UNAVAILABLE, sinr = CellInfo.UNAVAILABLE, level = sig.level
+                        rsrpOrDbm = cleanSignal(sig.dbm), rsrq = -1, sinr = -1, level = cleanSignal(sig.level)
                     )
                 }
                 is CellInfoGsm -> {
@@ -386,7 +414,7 @@ class WirelessCollector(
                         mcc = id.mccString ?: "", mnc = id.mncString ?: "",
                         tacOrLac = id.lac.toLong(), cidOrNci = id.cid.toLong(),
                         pciOrPsc = -1, channelArfcn = id.arfcn, bwOrBands = "",
-                        rsrpOrDbm = sig.dbm, rsrq = CellInfo.UNAVAILABLE, sinr = CellInfo.UNAVAILABLE, level = sig.level
+                        rsrpOrDbm = cleanSignal(sig.dbm), rsrq = -1, sinr = -1, level = cleanSignal(sig.level)
                     )
                 }
                 else -> continue
@@ -394,6 +422,9 @@ class WirelessCollector(
             database.enqueue(rec)
         }
     }
+
+    private fun cleanSignal(value: Int): Int =
+        if (value == CellInfo.UNAVAILABLE) -1 else value
 
     @SuppressLint("MissingPermission")
     private fun startBleContinuous() {
@@ -414,10 +445,20 @@ class WirelessCollector(
         runCatching {
             scanner.startScan(null, settings, bleCallback)
             bleScanning = true
+            lastBleResultMs = System.currentTimeMillis()
         }.onFailure {
             Log.w(TAG, "BLE startScan error: ${it.message}")
             bleScanning = false
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun restartBleScan() {
+        val scanner = btManager.adapter?.bluetoothLeScanner
+        runCatching { scanner?.stopScan(bleCallback) }
+        bleScanning = false
+        lastBleResultMs = System.currentTimeMillis()
+        startBleContinuous()
     }
 
     @SuppressLint("MissingPermission")

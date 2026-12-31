@@ -11,8 +11,8 @@ android {
         applicationId = "com.sensorvault.collector"
         minSdk = 31
         targetSdk = 31
-        versionCode = 8
-        versionName = "1.6.1"
+        versionCode = 9
+        versionName = "1.6.2"
     }
 
     buildTypes {

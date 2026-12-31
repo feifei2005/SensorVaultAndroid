@@ -8,6 +8,7 @@ import android.util.Log
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -187,6 +188,7 @@ class SafeFlacWriter(
         runCatching { fos?.close() }
 
         if (file != null && bytesWrittenPart > 0) {
+            patchStreamInfoTotalSamples(file, totalFramesFed)
             onSegmentFinished?.invoke(
                 DbRecord.AudioSeg(
                     startMs = partStartMs,
@@ -205,6 +207,60 @@ class SafeFlacWriter(
         bos = null
         fos = null
         currentFile = null
+    }
+
+    /**
+     * MediaCodec's streaming FLAC encoder (c2.android.flac.encoder) emits STREAMINFO with
+     * total_samples = 0 because it does not know the final length while encoding. That makes
+     * libsndfile report INT64_MAX frames and ffprobe omit duration, so players cannot seek.
+     * Patch the 36-bit total_samples field after EOS using the frames actually fed to the codec.
+     */
+    private fun patchStreamInfoTotalSamples(file: File, totalSamples: Long) {
+        if (totalSamples <= 0L) return
+        runCatching {
+            RandomAccessFile(file, "rw").use { raf ->
+                val magic = ByteArray(4)
+                raf.readFully(magic)
+                if (String(magic, Charsets.US_ASCII) != "fLaC") return@use
+
+                while (true) {
+                    val header = ByteArray(4)
+                    raf.readFully(header)
+                    val isLast = (header[0].toInt() and 0x80) != 0
+                    val blockType = header[0].toInt() and 0x7F
+                    val blockLength = ((header[1].toInt() and 0xFF) shl 16) or
+                        ((header[2].toInt() and 0xFF) shl 8) or
+                        (header[3].toInt() and 0xFF)
+                    val blockStart = raf.filePointer
+
+                    if (blockType == 0 && blockLength >= 34) {
+                        val data = ByteArray(blockLength)
+                        raf.readFully(data)
+                        var packed = 0L
+                        for (i in 10..17) {
+                            packed = (packed shl 8) or (data[i].toLong() and 0xFF)
+                        }
+                        // STREAMINFO packs: sampleRate(20) | channels(3) | bitsPerSample(5) | totalSamples(36)
+                        val patched = (packed and (-1L shl 36)) or
+                            (totalSamples and 0xFFFFFFFFFL)
+                        var value = patched
+                        for (i in 17 downTo 10) {
+                            data[i] = (value and 0xFF).toByte()
+                            value = value ushr 8
+                        }
+                        raf.seek(blockStart)
+                        raf.write(data)
+                        Log.d(TAG, "Patched FLAC total_samples=${totalSamples} in ${file.name}")
+                        return@use
+                    }
+
+                    if (isLast) return@use
+                    raf.seek(blockStart + blockLength)
+                }
+            }
+        }.onFailure {
+            Log.w(TAG, "Failed to patch FLAC STREAMINFO in ${file.name}: ${it.message}")
+        }
     }
 
     override fun close() {
